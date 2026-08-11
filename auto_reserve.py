@@ -53,6 +53,23 @@ KST = timezone(timedelta(hours=9))
 MIN_INTERVAL = 5.0
 DEFAULT_INTERVAL = 10.0
 
+#: 코레일이 요청을 자동화 도구로 판정했을 때 돌려주는 코드.
+#: 2026년 초부터 모바일 API에 적용되어 korail2 라이브러리 호출이 전부 거부된다.
+ANTI_BOT_CODE = "MACRO ERROR"
+
+ANTI_BOT_NOTICE = """
+코레일이 이 요청을 자동화 도구로 판정해 거부했습니다 (MACRO ERROR).
+
+korail2 라이브러리가 사용하는 모바일 API에 코레일의 자동화 차단이 적용되어,
+현재 이 스크립트로는 조회·예약을 할 수 없습니다. 계정이나 비밀번호 문제가 아닙니다.
+
+코레일톡 앱이나 홈페이지에서 직접 예매해 주세요.
+"""
+
+
+def is_anti_bot_error(e):
+    return getattr(e, "code", None) == ANTI_BOT_CODE
+
 TRAIN_TYPE_CHOICES = [
     ("KTX / KTX-산천", TrainType.KTX),
     ("전체", TrainType.ALL),
@@ -359,6 +376,13 @@ def watch_loop(korail, cfg, targets, target_labels):
                 print("재로그인 실패: %s" % e)
         except KeyboardInterrupt:
             raise
+        except KorailError as e:
+            # 자동화 차단은 재시도해도 풀리지 않으므로 즉시 중단한다.
+            if is_anti_bot_error(e):
+                print(ANTI_BOT_NOTICE)
+                return False
+            consecutive_errors += 1
+            print("\n조회 오류(%d회 연속): %s" % (consecutive_errors, e))
         except Exception as e:
             consecutive_errors += 1
             print("\n조회 오류(%d회 연속): %s" % (consecutive_errors, e))
@@ -445,7 +469,10 @@ def main():
     print("로그인 중...")
     korail = Korail(korail_id, korail_pw, auto_login=False)
     if not korail.login():
-        print("로그인 실패. ID/비밀번호를 확인하세요.")
+        # login()은 실패 사유와 무관하게 False만 돌려주므로 두 가능성을 함께 안내한다.
+        print("로그인 실패.")
+        print("  · ID/비밀번호를 확인하세요.")
+        print("  · 또는 코레일의 자동화 차단(MACRO ERROR)에 막혔을 수 있습니다.")
         sys.exit(1)
     print("로그인 성공: %s님" % korail.name)
 
@@ -479,7 +506,10 @@ def main():
         print("해당 조건의 열차가 없습니다. 역 이름/날짜를 확인하세요.")
         sys.exit(1)
     except KorailError as e:
-        print("조회 실패: %s" % e)
+        if is_anti_bot_error(e):
+            print(ANTI_BOT_NOTICE)
+        else:
+            print("조회 실패: %s" % e)
         sys.exit(1)
 
     targets, labels = select_targets(trains, args.trains)
