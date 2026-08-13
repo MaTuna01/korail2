@@ -11,7 +11,11 @@ watch_seat.py — 특정 구간·열차의 예매가능 좌석이 생기면 알�
         python watch_seat.py --dep 서울 --arr 부산 --date 20260815 \\
         --time 100000 --train-no 1001 --interval 60
 
-크리덴셜은 환경변수 KORAIL_ID / KORAIL_PW 로 전달한다.
+크리덴셜은 다음 우선순위로 읽는다:
+  1) 환경변수 KORAIL_ID / KORAIL_PW
+  2) 스크립트와 같은 폴더의 .env 파일 (KORAIL_ID=..., KORAIL_PW=...)
+  3) 위 둘 다 없으면 실행 중 콘솔에서 직접 입력받음
+.env 는 .gitignore 에 등록되어 커밋되지 않는다. (템플릿은 .env.example 참고)
 
 주의: Korail 서버에 대한 예의를 지키기 위해 --interval 을 너무 짧게 두지 말 것.
 기본 60초(폴당 조회 1회)면 충분하다.
@@ -19,12 +23,20 @@ watch_seat.py — 특정 구간·열차의 예매가능 좌석이 생기면 알�
 from __future__ import print_function
 
 import argparse
+import getpass
 import os
 import random
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta
+import warnings
+from datetime import datetime, timedelta, timezone
+
+# 벤더된 korail2 패키지가 내부적으로 datetime.utcnow() 를 써서 폴링마다
+# DeprecationWarning(py3.12+)을 낸다. 콘솔을 깨끗이 유지하기 위해 억제한다.
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+KST = timezone(timedelta(hours=9))
 
 from korail2 import (
     Korail,
@@ -40,11 +52,45 @@ from korail2 import (
 
 def _kst_now():
     """Korail은 한국시간(KST) 기준이다."""
-    return datetime.utcnow() + timedelta(hours=9)
+    return datetime.now(KST)
 
 
 def _ts():
     return _kst_now().strftime("%H:%M:%S")
+
+
+def load_dotenv(path=None):
+    """.env 파일의 KEY=VALUE 를 os.environ 에 채운다.
+
+    이미 환경변수로 설정돼 있으면 덮어쓰지 않는다(환경변수가 우선).
+    별도 패키지 없이 동작하는 최소 구현. `export KEY=val`, 따옴표, # 주석 지원.
+    """
+    if path is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):]
+            key, _, val = line.partition("=")
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+
+
+def _prompt(label, default=None):
+    """대화형 입력. 비우고 Enter를 치면 default 를 쓴다."""
+    suffix = " [%s]" % default if default else ""
+    try:
+        val = input("%s%s: " % (label, suffix)).strip()
+    except EOFError:
+        val = ""
+    return val or default
 
 
 def resolve_train_type(name):
@@ -135,8 +181,8 @@ def main(argv=None):
         description="특정 구간·열차의 예매가능 좌석이 생기면 알림.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--dep", required=True, help="출발역 (예: 서울)")
-    parser.add_argument("--arr", required=True, help="도착역 (예: 부산)")
+    parser.add_argument("--dep", default=None, help="출발역 (예: 서울). 생략 시 실행 후 입력받음")
+    parser.add_argument("--arr", default=None, help="도착역 (예: 부산). 생략 시 실행 후 입력받음")
     parser.add_argument("--date", default=None, help="출발 날짜 yyyyMMdd (기본: 오늘 KST)")
     parser.add_argument("--time", default=None, help="출발 시각 hhmmss (기본: 지금 KST)")
     parser.add_argument(
@@ -157,19 +203,35 @@ def main(argv=None):
     parser.add_argument("--no-desktop", action="store_true", help="macOS 데스크톱 알림 끄기")
     args = parser.parse_args(argv)
 
-    korail_id = os.environ.get("KORAIL_ID")
+    # .env 파일이 있으면 먼저 로드 (환경변수가 이미 있으면 그쪽이 우선).
+    load_dotenv()
+
+    # 계정: 환경변수/.env 우선, 없으면 대화형으로 입력받는다(파이참에서 그냥 Run 하는 경우).
+    korail_id = os.environ.get("KORAIL_ID") or _prompt("코레일 ID (회원번호/이메일/전화번호)")
     korail_pw = os.environ.get("KORAIL_PW")
+    if not korail_pw:
+        korail_pw = getpass.getpass("코레일 비밀번호: ")
     if not korail_id or not korail_pw:
-        raise SystemExit("환경변수 KORAIL_ID / KORAIL_PW 를 설정하세요.")
+        raise SystemExit("ID/비밀번호가 필요합니다. (환경변수 KORAIL_ID/KORAIL_PW 또는 프롬프트 입력)")
+
+    # 구간·열차: dep/arr 를 인자로 주면 그대로, 아니면 대화형으로 물어본다.
+    if args.dep and args.arr:
+        dep, arr = args.dep, args.arr
+        date = args.date or _kst_now().strftime("%Y%m%d")
+        req_time = args.time or _kst_now().strftime("%H%M%S")
+        train_no = args.train_no
+    else:
+        dep = args.dep or _prompt("출발역", "서울")
+        arr = args.arr or _prompt("도착역", "부산")
+        date = args.date or _prompt("출발 날짜(yyyyMMdd)", _kst_now().strftime("%Y%m%d"))
+        req_time = args.time or _prompt("출발 시각(hhmmss)", _kst_now().strftime("%H%M%S"))
+        train_no = args.train_no or (_prompt("열차번호 (비우면 그 시각 이후 첫 열차)", "") or None)
 
     if args.interval < 20:
         print("경고: --interval 이 20초 미만입니다. 서버 예의를 위해 늘리는 것을 권장합니다.")
 
     train_type = resolve_train_type(args.train_type)
     passengers = build_passengers(args.adults, args.children, args.seniors)
-
-    date = args.date or _kst_now().strftime("%Y%m%d")
-    req_time = args.time or _kst_now().strftime("%H%M%S")
 
     desktop = not args.no_desktop
 
@@ -178,8 +240,8 @@ def main(argv=None):
     if not korail.login():
         raise SystemExit("로그인 실패. ID/비밀번호를 확인하세요.")
     print("로그인 성공. 감시 시작: %s → %s, %s %s, 열차=%s, 종류=%s"
-          % (args.dep, args.arr, date, req_time,
-             args.train_no or "(첫 열차)", args.train_type))
+          % (dep, arr, date, req_time,
+             train_no or "(첫 열차)", args.train_type))
     print("좌석이 없음→생김으로 바뀌면 알립니다. 종료: Ctrl-C\n")
 
     prev_available = None  # None = 아직 baseline 미확정
@@ -187,12 +249,12 @@ def main(argv=None):
     while True:
         try:
             trains = korail.search_train(
-                args.dep, args.arr, date, req_time,
+                dep, arr, date, req_time,
                 train_type=train_type,
                 passengers=passengers,
                 include_no_seats=True,  # 좌석 없어도 대상 열차를 계속 추적하려면 필수
             )
-            target = select_target(trains, args.train_no, req_time)
+            target = select_target(trains, train_no, req_time)
 
             if target is None:
                 print("[%s] 대상 열차를 찾지 못했습니다 (출발 시각이 지났거나 열차번호 불일치)." % _ts())
