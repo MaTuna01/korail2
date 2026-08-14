@@ -6,10 +6,18 @@ watch_seat.py — 특정 구간·열차의 예매가능 좌석이 생기면 알�
 좌석이 "없음 → 생김"으로 바뀌는 순간에만 알린다(중복 억제). 매진됐다가 다시
 생기면 재알림한다. 조회·알림 전용이며 자동 예매는 하지 않는다.
 
+여러 대의 열차를 동시에 감시할 수 있다. 인자 없이 실행하면 입력한 시각 이후의
+열차 목록을 번호와 함께 보여주고, 감시할 열차를 복수로 고를 수 있다.
+감시 대상이 몇 대든 폴링당 조회 요청은 1회로 동일하다(한 번의 조회 결과를 공유).
+
 사용 예:
+    # 대화형: 목록에서 골라 여러 대 감시
+    python watch_seat.py
+
+    # 비대화형: 열차번호를 쉼표로 여러 개
     KORAIL_ID=... KORAIL_PW=... \\
         python watch_seat.py --dep 서울 --arr 부산 --date 20260815 \\
-        --time 100000 --train-no 1001 --interval 60
+        --time 100000 --train-no 1001,1003 --interval 60
 
 크리덴셜은 다음 우선순위로 읽는다:
   1) 환경변수 KORAIL_ID / KORAIL_PW
@@ -48,6 +56,8 @@ from korail2 import (
     NeedToLoginError,
     NoResultsError,
 )
+# Schedule 은 패키지 __init__ 에서 재export 되지 않아 모듈에서 직접 가져온다.
+from korail2.korail2 import Schedule
 
 
 def _kst_now():
@@ -162,18 +172,97 @@ def seat_detail(train):
     return ("예약가능: " + ", ".join(parts)) if parts else "좌석 없음"
 
 
-def select_target(trains, train_no, req_time):
-    """감시 대상 열차 하나를 고른다."""
-    if train_no:
+def select_targets(trains, train_nos, req_time):
+    """감시 대상 열차 목록을 고른다.
+
+    train_nos 가 비어 있으면 요청 시각 이후 첫 열차 1대만 고른다(기존 동작).
+    지정돼 있으면 번호가 일치하는 열차를 조회 결과 순서(=출발 시각 순)로 돌려준다.
+    """
+    if not train_nos:
+        # API가 시각 오름차순으로 주므로 첫 매치가 곧 가장 이른 열차다.
         for t in trains:
-            if str(t.train_no) == str(train_no):
-                return t
-        return None
-    # train_no 미지정: 요청 시각 이후 첫 열차 (API가 시각 오름차순으로 준다)
-    for t in trains:
-        if t.dep_time >= req_time:
-            return t
-    return trains[0] if trains else None
+            if t.dep_time >= req_time:
+                return [t]
+        return [trains[0]] if trains else []
+
+    wanted = {str(n) for n in train_nos}
+    return [t for t in trains if str(t.train_no) in wanted]
+
+
+def parse_indices(text, max_index):
+    """'1,3,5-7' / 'all' / '' 를 0-based 인덱스 리스트로 변환한다.
+
+    빈 문자열은 첫 번째 항목([0])을 뜻한다. 중복은 제거하고 오름차순 정렬한다.
+    잘못된 토큰이나 범위를 벗어난 번호는 ValueError.
+    """
+    text = (text or "").strip()
+    if not text:
+        return [0]
+    if text.lower() == "all":
+        return list(range(max_index))
+
+    picked = set()
+    for token in text.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if "-" in token:
+            lo_s, _, hi_s = token.partition("-")
+            lo, hi = _one_index(lo_s, max_index), _one_index(hi_s, max_index)
+            if lo > hi:
+                raise ValueError("범위가 거꾸로입니다: '%s'" % token)
+            picked.update(range(lo, hi + 1))
+        else:
+            picked.add(_one_index(token, max_index))
+
+    if not picked:
+        raise ValueError("선택된 항목이 없습니다.")
+    return sorted(picked)
+
+
+def _one_index(token, max_index):
+    """'3' 같은 1-based 번호를 0-based 인덱스로. 범위 밖이면 ValueError."""
+    token = token.strip()
+    if not token.isdigit():
+        raise ValueError("번호가 아닙니다: '%s'" % token)
+    n = int(token)
+    if not (1 <= n <= max_index):
+        raise ValueError("1~%d 범위를 벗어났습니다: '%s'" % (max_index, token))
+    return n - 1
+
+
+def train_line(train):
+    """목록/로그에 쓰는 한 줄 표현. Train.__repr__ 에 열차번호를 덧붙인다."""
+    return "#%s %r" % (train.train_no, train)
+
+
+def train_label(train):
+    """좌석 상태를 뺀 열차 식별용 표현.
+
+    Train.__repr__ 은 좌석 상태까지 붙이므로, 나중에 재사용하면 과거 상태를
+    보여주게 된다. 부모(Schedule)의 표현만 쓰면 구간·시각만 남는다.
+    """
+    return "#%s %s" % (train.train_no, Schedule.__repr__(train))
+
+
+def choose_trains(trains):
+    """번호 매긴 목록을 출력하고 감시할 열차를 복수로 선택받는다."""
+    print("\n조회된 열차 (%d편):" % len(trains))
+    for i, t in enumerate(trains, 1):
+        print("%2d) %s  →  %s" % (i, train_line(t), seat_detail(t)))
+    print("")
+
+    while True:
+        try:
+            raw = input("감시할 열차 번호 (쉼표/범위, 예: 1,3,5-7 / all) [1]: ").strip()
+        except EOFError:
+            raw = ""
+        try:
+            indices = parse_indices(raw, len(trains))
+        except ValueError as e:
+            print("  입력 오류: %s — 다시 입력하세요." % e)
+            continue
+        return [trains[i] for i in indices]
 
 
 def main(argv=None):
@@ -188,7 +277,8 @@ def main(argv=None):
     parser.add_argument(
         "--train-no",
         default=None,
-        help="감시할 특정 열차번호(h_trn_no). 미지정 시 --time 이후 첫 열차를 감시",
+        help="감시할 열차번호(h_trn_no). 쉼표로 여러 대 지정 가능 (예: 1001,1003). "
+             "미지정 시 대화형으로 목록에서 선택",
     )
     parser.add_argument(
         "--train-type",
@@ -214,18 +304,21 @@ def main(argv=None):
     if not korail_id or not korail_pw:
         raise SystemExit("ID/비밀번호가 필요합니다. (환경변수 KORAIL_ID/KORAIL_PW 또는 프롬프트 입력)")
 
-    # 구간·열차: dep/arr 를 인자로 주면 그대로, 아니면 대화형으로 물어본다.
-    if args.dep and args.arr:
-        dep, arr = args.dep, args.arr
-        date = args.date or _kst_now().strftime("%Y%m%d")
-        req_time = args.time or _kst_now().strftime("%H%M%S")
-        train_no = args.train_no
-    else:
+    # 구간: dep/arr 를 인자로 주면 비대화형, 아니면 대화형으로 물어본다.
+    interactive = not (args.dep and args.arr)
+    if interactive:
         dep = args.dep or _prompt("출발역", "서울")
         arr = args.arr or _prompt("도착역", "부산")
         date = args.date or _prompt("출발 날짜(yyyyMMdd)", _kst_now().strftime("%Y%m%d"))
         req_time = args.time or _prompt("출발 시각(hhmmss)", _kst_now().strftime("%H%M%S"))
-        train_no = args.train_no or (_prompt("열차번호 (비우면 그 시각 이후 첫 열차)", "") or None)
+    else:
+        dep, arr = args.dep, args.arr
+        date = args.date or _kst_now().strftime("%Y%m%d")
+        req_time = args.time or _kst_now().strftime("%H%M%S")
+
+    train_nos = []
+    if args.train_no:
+        train_nos = [s.strip() for s in args.train_no.split(",") if s.strip()]
 
     if args.interval < 20:
         print("경고: --interval 이 20초 미만입니다. 서버 예의를 위해 늘리는 것을 권장합니다.")
@@ -239,35 +332,83 @@ def main(argv=None):
     korail = Korail(korail_id, korail_pw, auto_login=False)
     if not korail.login():
         raise SystemExit("로그인 실패. ID/비밀번호를 확인하세요.")
-    print("로그인 성공. 감시 시작: %s → %s, %s %s, 열차=%s, 종류=%s"
-          % (dep, arr, date, req_time,
-             train_no or "(첫 열차)", args.train_type))
-    print("좌석이 없음→생김으로 바뀌면 알립니다. 종료: Ctrl-C\n")
+    print("로그인 성공. 조회: %s → %s, %s %s, 종류=%s"
+          % (dep, arr, date, req_time, args.train_type))
 
-    prev_available = None  # None = 아직 baseline 미확정
+    def search():
+        # 좌석이 없어도 대상 열차를 계속 추적해야 하므로 include_no_seats=True 필수.
+        return korail.search_train(
+            dep, arr, date, req_time,
+            train_type=train_type,
+            passengers=passengers,
+            include_no_seats=True,
+        )
+
+    # 감시 대상 확정 — 목록 조회와 폴링이 같은 search_train 호출을 공유한다.
+    try:
+        candidates = search()
+    except NoResultsError:
+        raise SystemExit("해당 시각 이후 조회된 열차가 없습니다.")
+
+    if train_nos:
+        targets = select_targets(candidates, train_nos, req_time)
+        found_nos = {str(t.train_no) for t in targets}
+        missing = [n for n in train_nos if n not in found_nos]
+        if missing:
+            print("경고: 조회 목록에 없는 열차번호 — %s" % ", ".join(missing))
+        if not targets:
+            raise SystemExit("지정한 열차번호가 조회 목록에 하나도 없습니다.")
+    elif interactive:
+        targets = choose_trains(candidates)
+    else:
+        # 비대화형인데 --train-no 도 없으면 기존 폴백: 그 시각 이후 첫 열차.
+        targets = select_targets(candidates, [], req_time)
+        if not targets:
+            raise SystemExit("감시할 열차를 찾지 못했습니다.")
+
+    watch_nos = [str(t.train_no) for t in targets]   # 감시 순서 고정
+    labels = {str(t.train_no): train_label(t) for t in targets}
+    prev = {no: None for no in watch_nos}            # None = 아직 baseline 미확정
+    all_missing_streak = 0
+
+    print("\n감시 시작 (%d편):" % len(targets))
+    for t in targets:
+        print("  - %s" % train_line(t))
+    print("좌석이 없음→생김으로 바뀌면 알립니다. 종료: Ctrl-C\n")
 
     while True:
         try:
-            trains = korail.search_train(
-                dep, arr, date, req_time,
-                train_type=train_type,
-                passengers=passengers,
-                include_no_seats=True,  # 좌석 없어도 대상 열차를 계속 추적하려면 필수
-            )
-            target = select_target(trains, train_no, req_time)
+            trains = search()
+            found = {str(t.train_no): t for t in trains}
 
-            if target is None:
-                print("[%s] 대상 열차를 찾지 못했습니다 (출발 시각이 지났거나 열차번호 불일치)." % _ts())
-            else:
+            seen_any = False
+            for no in watch_nos:
+                target = found.get(no)
+                if target is None:
+                    print("[%s] %s — 목록에서 사라짐 (출발했거나 조회 범위 밖)."
+                          % (_ts(), labels[no]))
+                    # prev 는 그대로 둔다. 잠깐 사라졌다 돌아왔을 때
+                    # 좌석이 계속 있었다면 중복 알림이 나가지 않게 하기 위함.
+                    continue
+
+                seen_any = True
                 available = target.has_seat()
-                print("[%s] %r  →  %s" % (_ts(), target, seat_detail(target)))
-                if available and prev_available != True:
+                print("[%s] %s  →  %s" % (_ts(), train_line(target), seat_detail(target)))
+                if available and prev[no] is not True:
                     notify(
                         "예매가능 좌석 발견",
-                        "%r  (%s)" % (target, seat_detail(target)),
+                        "%s  (%s)" % (train_line(target), seat_detail(target)),
                         desktop=desktop,
                     )
-                prev_available = available
+                prev[no] = available
+
+            if seen_any:
+                all_missing_streak = 0
+            else:
+                all_missing_streak += 1
+                if all_missing_streak >= 3:
+                    print("\n감시 대상 열차가 모두 목록에서 사라졌습니다. 종료합니다.")
+                    return
 
         except NeedToLoginError:
             print("[%s] 세션 만료 — 재로그인 시도." % _ts())
@@ -276,7 +417,12 @@ def main(argv=None):
             except Exception as e:
                 print("   재로그인 실패: %s" % e)
         except NoResultsError:
+            # 조회 결과가 비었다는 건 대상이 전부 사라진 것과 같다.
             print("[%s] 해당 시각 이후 조회된 열차가 없습니다." % _ts())
+            all_missing_streak += 1
+            if all_missing_streak >= 3:
+                print("\n감시 대상 열차가 모두 목록에서 사라졌습니다. 종료합니다.")
+                return
         except KorailError as e:
             # MACRO 차단 등 서버측 오류 — 메시지를 그대로 노출하고 백오프
             print("[%s] Korail 오류: %s — 잠시 대기 후 재시도." % (_ts(), e))
